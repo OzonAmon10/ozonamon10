@@ -69,6 +69,7 @@ MENU = ReplyKeyboardMarkup(
         [KeyboardButton("📊 Отчёт за дату")],
         [KeyboardButton("🧮 Юнит-экономика"), KeyboardButton("🔌 Подключить Ozon")],
         [KeyboardButton("🔎 Поиск товара"), KeyboardButton("🤖 ИИ-помощник")],
+        [KeyboardButton("🚀 Продвижение ПФ Ozon")],
         [KeyboardButton("⬅️ Назад"), KeyboardButton("🏠 Главное меню")],
     ],
     resize_keyboard=True
@@ -567,6 +568,19 @@ def stats_text(period):
     )
 
 @user_database
+async def show_promotion_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Минимальная панель ПФ: только проверка реального подключения Seller API."""
+    await update.message.reply_text(
+        "🚀 ПРОДВИЖЕНИЕ ПФ OZON\n\n"
+        "Нажмите кнопку ниже, чтобы проверить подключение Ozon Seller API.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔌 Проверить подключение Seller API", callback_data="ozon_status")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+        ])
+    )
+
+
+@user_database
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text(
@@ -869,14 +883,34 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "ozon_status":
         try:
             creds = get_ozon_credentials()
-            with connect() as c:
-                count = c.execute("SELECT COUNT(*) FROM ozon_price_snapshots").fetchone()[0]
-            if creds:
-                await query.message.reply_text(f"✅ Кабинет подключён (Client-Id: {creds[0]}). Товаров в мониторинге: {count}. Проверка примерно каждые {OZON_CHECK_INTERVAL} мин.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Переподключить", callback_data="ozon_connect")],[InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]]))
-            else:
-                await query.message.reply_text("Кабинет Ozon пока не подключён.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔌 Подключить кабинет", callback_data="ozon_connect")],[InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]]))
+            if not creds:
+                await query.message.reply_text(
+                    "⚠️ Seller API не подключён. Сначала подключите Ozon Seller API через раздел «🔌 Подключить Ozon».",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔌 Подключить Seller API", callback_data="ozon_connect")],
+                        [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+                    ])
+                )
+                return
+            client_id, api_key = creds
+            await ozon_post(client_id, api_key, "/v3/product/list", {
+                "filter": {"visibility": "ALL"}, "limit": 1
+            })
+            await query.message.reply_text(
+                f"✅ Seller API подключён и отвечает.\nClient-Id: {client_id}",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+                ])
+            )
         except Exception as exc:
-            await query.message.reply_text(f"Не удалось прочитать настройки: {str(exc)[:250]}", reply_markup=MENU)
+            await query.message.reply_text(
+                "❌ Проверка Seller API не пройдена. Проверьте Client-Id, Api-Key и права ключа.\n"
+                + str(exc)[:250],
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔌 Переподключить Seller API", callback_data="ozon_connect")],
+                    [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+                ])
+            )
         return
 
     if data == "unit_back":
@@ -1240,7 +1274,7 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     menu_actions = {
         "📦 Товары", "➕ Добавить товар", "💰 Изменить себестоимость",
         "🗑 Удалить товар", "🛒 Продажа", "↩️ Возврат", "💸 Расход", "💰 Выплата",
-        "📊 Статистика", "🛠 Управление операциями", "📜 История", "🧹 Сбросить продажи", "🔎 Поиск товара", "📅 Продажа за день", "📦 Отправка FBO", "📊 Отчёт за дату", "🧮 Юнит-экономика", "🔌 Подключить Ozon", "🤖 ИИ-помощник"
+        "📊 Статистика", "🛠 Управление операциями", "📜 История", "🧹 Сбросить продажи", "🔎 Поиск товара", "📅 Продажа за день", "📦 Отправка FBO", "📊 Отчёт за дату", "🧮 Юнит-экономика", "🔌 Подключить Ozon", "🤖 ИИ-помощник", "🚀 Продвижение ПФ Ozon"
     }
     if text in menu_actions:
         context.user_data.clear()
@@ -1296,6 +1330,8 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await begin_search(update, context)
         elif text == "🤖 ИИ-помощник":
             await begin_ai_assistant(update, context)
+        elif text == "🚀 Продвижение ПФ Ozon":
+            await show_promotion_panel(update, context)
         return
 
     if flow == "ozon_client_id":
