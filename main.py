@@ -543,6 +543,27 @@ def stats_text(period):
         f"• {name} — {item['qty']} шт. · {money(item['cost'])}"
         for name, item in sorted(shipped.items(), key=lambda x: x[0].casefold())
     ]
+
+    # Дополнительный свод по каждому товару.
+    # Возвраты вычитаются: возвращённый товар уходит продавцу,
+    # а не возвращается в остаток FBO на Ozon.
+    all_product_names = set(sold) | set(returned) | set(shipped)
+    product_totals = []
+    total_net_sold_qty = total_fbo_qty = total_combined_qty = 0
+    for name in sorted(all_product_names, key=str.casefold):
+        sold_for_product = sold.get(name, {}).get("qty", 0)
+        returned_for_product = returned.get(name, {}).get("qty", 0)
+        shipped_for_product = shipped.get(name, {}).get("qty", 0)
+        net_sold_for_product = sold_for_product - returned_for_product
+        combined_qty = net_sold_for_product + shipped_for_product
+        total_net_sold_qty += net_sold_for_product
+        total_fbo_qty += shipped_for_product
+        total_combined_qty += combined_qty
+        product_totals.append(
+            f"• {name}: {sold_for_product} − {returned_for_product} + "
+            f"{shipped_for_product} = {combined_qty} шт."
+        )
+
     net_cost = sold_cost - returned_cost + expenses
 
     return (
@@ -558,6 +579,9 @@ def stats_text(period):
         f"📦 ОТПРАВКИ FBO\n"
         + ("\n".join(shipment_lines) if shipment_lines else "Пока нет отправок FBO.")
         + f"\n\nПоставок: {len(shipment_ids)}\nВсего отправлено: {shipped_qty} шт.\nСебестоимость отправок: {money(shipped_cost)}\n\n"
+        f"📊 СВОД ПО ТОВАРАМ: ПРОДАНО − ВОЗВРАЩЕНО + ОТПРАВЛЕНО FBO\\n"
+        + ("\\n".join(product_totals) if product_totals else "Пока нет данных по товарам.")
+        + f"\\n\\nИтого: {total_net_sold_qty} + {total_fbo_qty} = {total_combined_qty} шт.\\n\\n"
         f"💸 РАСХОДЫ\n"
         f"{money(expenses)}\n\n"
         f"📦 ИТОГОВАЯ СЕБЕСТОИМОСТЬ С РАСХОДАМИ\n"
