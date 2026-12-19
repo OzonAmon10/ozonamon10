@@ -395,18 +395,66 @@ def _as_amount(value):
     except (TypeError, ValueError):
         return None
 
+def _price_object(item):
+    value = item.get("price")
+    return value if isinstance(value, dict) else {}
+
+
 def parse_seller_price(item):
-    # В разных версиях ответа Ozon цена может быть строкой или объектом.
-    for key in ("price", "marketing_seller_price", "marketing_price"):
-        amount = _as_amount(item.get(key))
+    """Цена продавца из актуальных полей Seller API; marketing_price не используем."""
+    price_obj = _price_object(item)
+    candidates = [
+        item.get("marketing_seller_price"),
+        price_obj.get("marketing_seller_price"),
+        price_obj.get("price"),
+        item.get("price") if not isinstance(item.get("price"), dict) else None,
+        item.get("base_price"),
+    ]
+    for value in candidates:
+        amount = _as_amount(value)
         if amount is not None and amount > 0:
             return amount
     return None
 
+
+def parse_old_price(item):
+    price_obj = _price_object(item)
+    for value in (price_obj.get("old_price"), item.get("old_price")):
+        amount = _as_amount(value)
+        if amount is not None and amount > 0:
+            return amount
+    return None
+
+
 async def fetch_customer_prices(client_id, api_key, items):
-    """Стандартный Seller API не гарантирует финальную цену покупателя и СПП.
-    Не подменяем эти показатели приблизительным расчётом из цены продавца."""
+    """Seller API не возвращает подтверждённую цену конкретного покупателя/СПП."""
     return {}
+
+
+def format_current_prices(items):
+    rows = []
+    for item in items:
+        offer = str(item.get("offer_id") or item.get("product_id") or "Без артикула").strip()
+        sku = str(item.get("sku") or "")
+        seller_price = parse_seller_price(item)
+        old_price = parse_old_price(item)
+        customer_price = _as_amount(item.get("customer_price"))
+        spp = _as_amount(item.get("spp_percent"))
+        if seller_price is None:
+            continue
+        line = f"• {offer}"
+        if sku:
+            line += f" (SKU {sku})"
+        line += f" — {money(seller_price)} ваша цена"
+        if customer_price is not None:
+            line += f", {money(customer_price)} покупателю"
+        if spp is not None:
+            line += f", СПП {spp:.1f}%"
+        if old_price is not None and old_price > seller_price:
+            line += f" (до скидки {money(old_price)})"
+        rows.append(line)
+    return rows
+
 
 def monitor_settings():
     with connect() as c:
@@ -454,7 +502,7 @@ def monitor_panel_text():
         f"Товары: {count} SKU с сохранённой историей",
         "Отслеживаю: моя цена; цена покупателя и СПП — при наличии этих данных в ответе Ozon",
         f"Данные покупателя: {customer_count} SKU; данные СПП: {spp_count} SKU",
-        "Сигнал: СПП от 1 п.п.; изменение цены от 1%",
+        "Сигнал: цена продавца от 1%; СПП — если Ozon вернёт соответствующее поле",
         f"Проверка: каждый {settings.get('interval_minutes', 60)} час(а)",
         "Тихие часы: отключены (24/7)",
         f"Последняя проверка: {last}",
@@ -472,11 +520,12 @@ async def check_one_ozon_db(db_path):
         settings = monitor_settings()
         creds = get_ozon_credentials()
         if not creds or not settings.get("enabled", 1):
-            return []
+            return {"changes": [], "items": [], "count": 0, "checked_at": None}
         client_id, api_key = creds
         items = await fetch_ozon_prices(client_id, api_key)
         customer_map = await fetch_customer_prices(client_id, api_key, items)
         changes = []
+        current_rows = []
         checked = now()
         price_threshold = float(settings.get("threshold_price_pct", 1.0))
         spp_threshold = float(settings.get("threshold_spp_pp", 1.0))
@@ -492,6 +541,14 @@ async def check_one_ozon_db(db_path):
                 valid_count += 1
                 sku = str(item.get("sku") or "")
                 customer_price, spp = customer_map.get(sku, (None, None))
+                current_rows.append({
+                    "offer_id": offer,
+                    "sku": sku,
+                    "seller_price": seller_price,
+                    "old_price": parse_old_price(item),
+                    "customer_price": customer_price,
+                    "spp_percent": spp,
+                })
                 old = c.execute("SELECT * FROM ozon_price_snapshots WHERE offer_id=?", (offer,)).fetchone()
                 if old:
                     if old["seller_price"] is not None and float(old["seller_price"]) > 0:
@@ -517,9 +574,23 @@ async def check_one_ozon_db(db_path):
                           (offer, str(item.get("product_id") or ""), sku, seller_price, customer_price, spp, checked))
             c.execute("UPDATE ozon_monitor_settings SET last_checked=?, last_error=NULL, product_count=? WHERE id=1",
                       (checked, valid_count))
-        return changes
+        return {"changes": changes, "items": current_rows, "count": valid_count, "checked_at": checked}
     finally:
         _current_db.reset(token)
+
+def split_telegram_text(text, limit=3800):
+    chunks = []
+    current = ""
+    for paragraph in text.split("\n"):
+        candidate = paragraph if not current else current + "\n" + paragraph
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = paragraph
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
 
 async def ozon_monitor_loop(app):
     await asyncio.sleep(20)
@@ -527,14 +598,16 @@ async def ozon_monitor_loop(app):
         db_paths = [DB_PATH] + list(USER_DB_DIR.glob("*.db"))
         for path in db_paths:
             try:
-                changes = await check_one_ozon_db(path)
+                result = await check_one_ozon_db(path)
+                changes = result["changes"]
                 if changes:
                     user_id = int(OWNER_TELEGRAM_ID) if path == DB_PATH and OWNER_TELEGRAM_ID else (int(path.stem) if path.parent == USER_DB_DIR else None)
                     if user_id:
-                        text_msg = "🔔 Изменения в кабинете Ozon\n\n" + "\n\n".join(changes[:30])
+                        text_msg = "🔔 Ozon изменил цены / СПП\n\n" + "\n\n".join(changes[:30])
                         if len(changes) > 30:
                             text_msg += f"\n\nИ ещё изменений: {len(changes)-30}."
-                        await app.bot.send_message(chat_id=user_id, text=text_msg)
+                        for chunk in split_telegram_text(text_msg):
+                            await app.bot.send_message(chat_id=user_id, text=chunk)
             except Exception as exc:
                 set_monitor_error(path, exc)
                 print(f"Ozon monitor error for {path.name}: {str(exc)[:250]}")
@@ -1022,11 +1095,36 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not creds:
                 raise RuntimeError("Сначала подключите Ozon Seller API.")
             set_monitor_enabled(True)
-            changes = await check_one_ozon_db(_current_db.get() or DB_PATH)
-            summary = f"\n\nПроверка завершена. Изменений выше порогов: {len(changes)}."
+            await query.message.reply_text("⏳ Запросил у Ozon свежие цены. Сейчас загружу список товаров.")
+            result = await check_one_ozon_db(_current_db.get() or DB_PATH)
+            items = result["items"]
+            changes = result["changes"]
+            rows = format_current_prices([
+                {
+                    "offer_id": x["offer_id"],
+                    "sku": x["sku"],
+                    "price": {"price": x["seller_price"], "old_price": x["old_price"]},
+                    "customer_price": x["customer_price"],
+                    "spp_percent": x["spp_percent"],
+                }
+                for x in items
+            ])
+            header = (
+                f"✅ Проверка завершена: {result['count']} SKU.\n"
+                f"💰 Цены сейчас ({result['count']} SKU)\n\n"
+            )
+            report = header + ("\n".join(rows) if rows else "Ozon не вернул распознаваемые цены для товаров.")
+            report += (
+                "\n\nℹ️ Цена покупателя и СПП не предоставляются в актуальном ответе "
+                "стандартного Seller API, поэтому я их не рассчитываю и не показываю как реальные."
+            )
             if changes:
-                summary += "\n\n" + "\n\n".join(changes[:15])
-            await query.message.reply_text(monitor_panel_text() + summary, reply_markup=ozon_monitor_keyboard())
+                report += "\n\n🔔 Изменения выше порогов:\n" + "\n".join(changes[:20])
+            else:
+                report += "\n\n✅ Изменений выше заданных порогов нет."
+            for chunk in split_telegram_text(report):
+                await query.message.reply_text(chunk)
+            await query.message.reply_text(monitor_panel_text(), reply_markup=ozon_monitor_keyboard())
         except Exception as exc:
             await query.message.reply_text("❌ Не удалось выполнить проверку: " + str(exc)[:300], reply_markup=ozon_monitor_keyboard())
         return
