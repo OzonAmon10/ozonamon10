@@ -426,9 +426,139 @@ def parse_old_price(item):
     return None
 
 
+def _norm_report_header(value):
+    value = str(value or "").strip().lower().replace("ё", "е")
+    return re.sub(r"[\s\.,;:/\\()\-]+", " ", value).strip()
+
+
+def _parse_ozon_products_report(content):
+    """Возвращает {sku: (цена_на_сайте, spp)} из XLSX/CSV отчёта Ozon."""
+    rows = []
+    # Ozon может отдавать файл в XLSX либо CSV в зависимости от версии отчёта.
+    if content[:2] == b"PK":
+        try:
+            from openpyxl import load_workbook
+            from io import BytesIO
+            workbook = load_workbook(BytesIO(content), read_only=True, data_only=True)
+            sheet = workbook.active
+            rows = list(sheet.iter_rows(values_only=True))
+            workbook.close()
+        except Exception as exc:
+            raise RuntimeError(f"Не удалось прочитать XLSX-отчёт Ozon: {exc}")
+    else:
+        import csv
+        import io
+        decoded = None
+        for encoding in ("utf-8-sig", "utf-8", "cp1251"):
+            try:
+                decoded = content.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if decoded is None:
+            raise RuntimeError("Не удалось определить кодировку отчёта Ozon.")
+        sample = decoded[:4096]
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\\t")
+        except csv.Error:
+            dialect = csv.excel
+        rows = list(csv.reader(io.StringIO(decoded), dialect))
+
+    if not rows:
+        return {}
+
+    headers = [_norm_report_header(x) for x in rows[0]]
+    def find_col(predicates):
+        for idx, header in enumerate(headers):
+            if any(predicate(header) for predicate in predicates):
+                return idx
+        return None
+
+    price_col = find_col([
+        lambda h: h == "цена на сайте",
+        lambda h: h.startswith("цена на сайте "),
+        lambda h: "текущая цена с учетом скидки" in h,
+        lambda h: "цена покупателя" in h,
+    ])
+    if price_col is None:
+        raise RuntimeError(
+            "В отчёте Ozon не найден столбец «Цена на сайте». "
+            "Проверьте состав отчёта в кабинете Seller."
+        )
+
+    sku_cols = [
+        idx for idx, header in enumerate(headers)
+        if "sku" in header and ("ozon" in header or header == "sku")
+    ]
+    if not sku_cols:
+        sku_cols = [idx for idx, header in enumerate(headers) if header.endswith("sku")]
+    if not sku_cols:
+        raise RuntimeError("В отчёте Ozon не найдены столбцы Ozon SKU.")
+
+    spp_col = find_col([
+        lambda h: h == "спп",
+        lambda h: h.startswith("спп "),
+        lambda h: "скидка постоянного покупателя" in h,
+        lambda h: "скидка постоянного клиента" in h,
+    ])
+
+    result = {}
+    for row in rows[1:]:
+        if not row:
+            continue
+        price = _as_amount(row[price_col] if price_col < len(row) else None)
+        if price is None or price <= 0:
+            continue
+        spp = _as_amount(row[spp_col] if spp_col is not None and spp_col < len(row) else None)
+        for sku_col in sku_cols:
+            sku = str(row[sku_col]).strip() if sku_col < len(row) and row[sku_col] not in (None, "") else ""
+            if sku and sku.lower() not in ("none", "nan", "0"):
+                result[sku] = (price, spp)
+    return result
+
+
 async def fetch_customer_prices(client_id, api_key, items):
-    """Seller API не возвращает подтверждённую цену конкретного покупателя/СПП."""
-    return {}
+    """
+    Получает покупательскую цену из официального отчёта товаров.
+    СПП заполняется только если отдельный столбец СПП действительно присутствует.
+    """
+    month = datetime.now().strftime("%Y-%m")
+    created = await ozon_post(
+        client_id, api_key, "/v1/report/products/create",
+        {"date": month, "language": "RU"}
+    )
+    code = (created.get("result") or {}).get("code") or created.get("code")
+    if not code:
+        raise RuntimeError("Ozon не вернул код отчёта товаров.")
+
+    report_info = {}
+    # Отчёты обычно формируются асинхронно. Ждём до 60 секунд.
+    for attempt in range(20):
+        report_info = await ozon_post(client_id, api_key, "/v1/report/info", {"code": code})
+        result = report_info.get("result") or report_info
+        status = str(result.get("status") or "").lower()
+        if status == "success" and result.get("file"):
+            file_url = result["file"]
+            break
+        if status == "failed":
+            raise RuntimeError("Ozon не смог сформировать отчёт товаров: " + str(result.get("error") or "ошибка без описания"))
+        if attempt < 19:
+            await asyncio.sleep(3)
+    else:
+        raise RuntimeError("Отчёт товаров Ozon ещё не готов за 60 секунд. Повторите проверку позже.")
+
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        response = await client.get(file_url)
+        response.raise_for_status()
+        report_bytes = response.content
+
+    by_sku = _parse_ozon_products_report(report_bytes)
+    result_map = {}
+    for item in items:
+        sku = str(item.get("sku") or "").strip()
+        if sku and sku in by_sku:
+            result_map[sku] = by_sku[sku]
+    return result_map
 
 
 def format_current_prices(items):
@@ -447,7 +577,7 @@ def format_current_prices(items):
             line += f" (SKU {sku})"
         line += f" — {money(seller_price)} ваша цена"
         if customer_price is not None:
-            line += f", {money(customer_price)} покупателю"
+            line += f", {money(customer_price)} цена на сайте"
         if spp is not None:
             line += f", СПП {spp:.1f}%"
         if old_price is not None and old_price > seller_price:
@@ -500,9 +630,9 @@ def monitor_panel_text():
         f"Кабинет: {creds[0] if creds else 'не подключён'}",
         f"Статус: {status}",
         f"Товары: {count} SKU с сохранённой историей",
-        "Отслеживаю: моя цена; цена покупателя и СПП — при наличии этих данных в ответе Ozon",
+        "Отслеживаю: моя цена и цена на сайте для покупателя; СПП — только если Ozon передаёт отдельное значение",
         f"Данные покупателя: {customer_count} SKU; данные СПП: {spp_count} SKU",
-        "Сигнал: цена продавца от 1%; СПП — если Ozon вернёт соответствующее поле",
+        "Сигнал: цена продавца / покупателя от 1%; СПП от 1 п.п. при наличии данных",
         f"Проверка: каждый {settings.get('interval_minutes', 60)} час(а)",
         "Тихие часы: отключены (24/7)",
         f"Последняя проверка: {last}",
@@ -510,7 +640,7 @@ def monitor_panel_text():
     if settings.get("last_error"):
         lines += ["", "⚠️ Последняя ошибка: " + str(settings["last_error"])[:250]]
     if creds and customer_count == 0:
-        lines += ["", "ℹ️ В стандартном ответе Seller API нет подтверждённых данных о цене покупателя/СПП. Основная цена продавца мониторится; эти показатели не рассчитываются приблизительно."]
+        lines += ["", "ℹ️ Цена покупателя загружается из официального отчёта товаров Ozon. Если данных пока нет, проверьте последнюю ошибку и доступность отчёта. СПП не рассчитывается по разнице цен."]
     return "\n".join(lines)
 
 async def check_one_ozon_db(db_path):
@@ -523,7 +653,13 @@ async def check_one_ozon_db(db_path):
             return {"changes": [], "items": [], "count": 0, "checked_at": None}
         client_id, api_key = creds
         items = await fetch_ozon_prices(client_id, api_key)
-        customer_map = await fetch_customer_prices(client_id, api_key, items)
+        customer_error = None
+        try:
+            customer_map = await fetch_customer_prices(client_id, api_key, items)
+        except Exception as exc:
+            # Сбой отчёта товаров не должен останавливать мониторинг основной цены.
+            customer_map = {}
+            customer_error = ("Отчёт цены на сайте: " + str(exc))[:350]
         changes = []
         current_rows = []
         checked = now()
@@ -570,11 +706,23 @@ async def check_one_ozon_db(db_path):
                         if abs(spp_diff) >= spp_threshold:
                             direction = "увеличилась" if spp_diff > 0 else "уменьшилась"
                             changes.append(f"🎯 {offer} (SKU {sku}): СПП {direction} на {abs(spp_diff):.2f} п.п. Было {old_spp:.2f}% → стало {spp:.2f}%.")
-                c.execute("INSERT OR REPLACE INTO ozon_price_snapshots(offer_id,product_id,sku,seller_price,customer_price,spp_percent,checked_at) VALUES(?,?,?,?,?,?,?)",
-                          (offer, str(item.get("product_id") or ""), sku, seller_price, customer_price, spp, checked))
-            c.execute("UPDATE ozon_monitor_settings SET last_checked=?, last_error=NULL, product_count=? WHERE id=1",
-                      (checked, valid_count))
-        return {"changes": changes, "items": current_rows, "count": valid_count, "checked_at": checked}
+                c.execute(
+                    """INSERT INTO ozon_price_snapshots
+                    (offer_id,product_id,sku,seller_price,customer_price,spp_percent,checked_at)
+                    VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(offer_id) DO UPDATE SET
+                        product_id=excluded.product_id,
+                        sku=excluded.sku,
+                        seller_price=excluded.seller_price,
+                        customer_price=COALESCE(excluded.customer_price, ozon_price_snapshots.customer_price),
+                        spp_percent=COALESCE(excluded.spp_percent, ozon_price_snapshots.spp_percent),
+                        checked_at=excluded.checked_at""",
+                    (offer, str(item.get("product_id") or ""), sku, seller_price, customer_price, spp, checked)
+                )
+            c.execute("UPDATE ozon_monitor_settings SET last_checked=?, last_error=?, product_count=? WHERE id=1",
+                      (checked, customer_error, valid_count))
+        return {"changes": changes, "items": current_rows, "count": valid_count,
+                "checked_at": checked, "customer_error": customer_error}
     finally:
         _current_db.reset(token)
 
@@ -1115,9 +1263,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             report = header + ("\n".join(rows) if rows else "Ozon не вернул распознаваемые цены для товаров.")
             report += (
-                "\n\nℹ️ Цена покупателя и СПП не предоставляются в актуальном ответе "
-                "стандартного Seller API, поэтому я их не рассчитываю и не показываю как реальные."
+                "\n\nℹ️ Цена покупателя берётся из столбца «Цена на сайте» официального отчёта товаров Ozon. "
+                "СПП показывается только при наличии отдельного столбца в отчёте; разницу цен за СПП не выдаём."
             )
+            if result.get("customer_error"):
+                report += "\n\n⚠️ Не удалось обновить цену на сайте: " + result["customer_error"][:250]
             if changes:
                 report += "\n\n🔔 Изменения выше порогов:\n" + "\n".join(changes[:20])
             else:
