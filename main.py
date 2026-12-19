@@ -68,6 +68,7 @@ MENU = ReplyKeyboardMarkup(
         [KeyboardButton("📅 Продажа за день"), KeyboardButton("📦 Отправка FBO")],
         [KeyboardButton("📊 Отчёт за дату")],
         [KeyboardButton("🧮 Юнит-экономика"), KeyboardButton("🔌 Подключить Ozon")],
+        [KeyboardButton("📈 Мониторинг цен и СПП")],
         [KeyboardButton("🔎 Поиск товара"), KeyboardButton("🤖 ИИ-помощник")],
         [KeyboardButton("🚀 Продвижение ПФ Ozon")],
         [KeyboardButton("⬅️ Назад"), KeyboardButton("🏠 Главное меню")],
@@ -127,6 +128,17 @@ def init_db():
             seller_price REAL, customer_price REAL, spp_percent REAL,
             checked_at TEXT NOT NULL
         )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS ozon_monitor_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 1,
+            threshold_spp_pp REAL NOT NULL DEFAULT 1,
+            threshold_price_pct REAL NOT NULL DEFAULT 1,
+            interval_minutes INTEGER NOT NULL DEFAULT 60,
+            last_checked TEXT,
+            last_error TEXT,
+            product_count INTEGER NOT NULL DEFAULT 0
+        )""")
+        c.execute("INSERT OR IGNORE INTO ozon_monitor_settings(id) VALUES(1)")
 
 def now():
     return datetime.now().isoformat(timespec="seconds")
@@ -335,6 +347,7 @@ def save_ozon_credentials(client_id, api_key):
     with connect() as c:
         c.execute("INSERT OR REPLACE INTO ozon_api(id, client_id, api_key_encrypted, created_at) VALUES(1,?,?,?)",
                   (client_id, encrypted, now()))
+        c.execute("UPDATE ozon_monitor_settings SET enabled=1, last_error=NULL WHERE id=1")
 
 def get_ozon_credentials():
     with connect() as c:
@@ -371,9 +384,14 @@ async def fetch_ozon_prices(client_id, api_key):
 
 def _as_amount(value):
     if isinstance(value, dict):
-        value = value.get("amount") or value.get("value")
+        # В ответах Seller API денежные значения могут приходить как строкой,
+        # так и вложенным объектом.
+        for key in ("amount", "value", "price", "customer_price"):
+            if value.get(key) not in (None, ""):
+                return _as_amount(value[key])
+        return None
     try:
-        return float(value) if value not in (None, "") else None
+        return float(str(value).replace(",", ".")) if value not in (None, "") else None
     except (TypeError, ValueError):
         return None
 
@@ -386,37 +404,83 @@ def parse_seller_price(item):
     return None
 
 async def fetch_customer_prices(client_id, api_key, items):
-    """Премиум-метод возвращает цену для покупателя; без доступа СПП не выдумываем."""
-    skus = [str(x.get("sku")) for x in items if x.get("sku") not in (None, "")]
-    if not skus:
-        return {}
-    result_map = {}
-    for start in range(0, len(skus), 1000):
+    """Стандартный Seller API не гарантирует финальную цену покупателя и СПП.
+    Не подменяем эти показатели приблизительным расчётом из цены продавца."""
+    return {}
+
+def monitor_settings():
+    with connect() as c:
+        row = c.execute("SELECT * FROM ozon_monitor_settings WHERE id=1").fetchone()
+    return dict(row) if row else {"enabled": 1, "threshold_spp_pp": 1, "threshold_price_pct": 1,
+                                  "interval_minutes": 60, "last_checked": None,
+                                  "last_error": None, "product_count": 0}
+
+def set_monitor_enabled(enabled):
+    with connect() as c:
+        c.execute("UPDATE ozon_monitor_settings SET enabled=? WHERE id=1", (1 if enabled else 0,))
+
+def set_monitor_error(db_path, error):
+    token = _current_db.set(Path(db_path))
+    try:
+        init_db()
+        with connect() as c:
+            c.execute("UPDATE ozon_monitor_settings SET last_checked=?, last_error=? WHERE id=1",
+                      (now(), str(error)[:350]))
+    finally:
+        _current_db.reset(token)
+
+def monitor_panel_text():
+    settings = monitor_settings()
+    creds = get_ozon_credentials()
+    with connect() as c:
+        count = c.execute("SELECT COUNT(*) FROM ozon_price_snapshots").fetchone()[0]
+        customer_count = c.execute("SELECT COUNT(*) FROM ozon_price_snapshots WHERE customer_price IS NOT NULL").fetchone()[0]
+        spp_count = c.execute("SELECT COUNT(*) FROM ozon_price_snapshots WHERE spp_percent IS NOT NULL").fetchone()[0]
+    status = "✅ включён" if settings["enabled"] else "⏸ выключен"
+    if not creds:
+        status = "⚠️ Seller API не подключён"
+    last_raw = settings.get("last_checked")
+    if last_raw:
         try:
-            data = await ozon_post(client_id, api_key, "/v1/product/prices/details", {"skus": skus[start:start+1000]})
-        except Exception:
-            return {}  # Обычно метод доступен только с Premium Pro.
-        rows = data.get("prices", data.get("result", {}).get("prices", [])) or []
-        for row in rows:
-            customer = _as_amount(row.get("customer_price"))
-            seller = _as_amount(row.get("price"))
-            if customer is not None and seller and seller > 0:
-                spp = max(0.0, min(100.0, (seller - customer) / seller * 100.0))
-                result_map[str(row.get("sku", ""))] = (customer, spp)
-    return result_map
+            last = datetime.fromisoformat(last_raw).strftime("%d.%m %H:%M")
+        except (TypeError, ValueError):
+            last = str(last_raw)
+    else:
+        last = "ещё не выполнялась"
+    lines = [
+        "📈 МОНИТОРИНГ ЦЕН И СПП", "",
+        f"Кабинет: {creds[0] if creds else 'не подключён'}",
+        f"Статус: {status}",
+        f"Товары: {count} SKU с сохранённой историей",
+        "Отслеживаю: моя цена; цена покупателя и СПП — при наличии этих данных в ответе Ozon",
+        f"Данные покупателя: {customer_count} SKU; данные СПП: {spp_count} SKU",
+        "Сигнал: СПП от 1 п.п.; изменение цены от 1%",
+        f"Проверка: каждый {settings.get('interval_minutes', 60)} час(а)",
+        "Тихие часы: отключены (24/7)",
+        f"Последняя проверка: {last}",
+    ]
+    if settings.get("last_error"):
+        lines += ["", "⚠️ Последняя ошибка: " + str(settings["last_error"])[:250]]
+    if creds and customer_count == 0:
+        lines += ["", "ℹ️ В стандартном ответе Seller API нет подтверждённых данных о цене покупателя/СПП. Основная цена продавца мониторится; эти показатели не рассчитываются приблизительно."]
+    return "\n".join(lines)
 
 async def check_one_ozon_db(db_path):
     token = _current_db.set(Path(db_path))
     try:
         init_db()
+        settings = monitor_settings()
         creds = get_ozon_credentials()
-        if not creds:
-            return
+        if not creds or not settings.get("enabled", 1):
+            return []
         client_id, api_key = creds
         items = await fetch_ozon_prices(client_id, api_key)
         customer_map = await fetch_customer_prices(client_id, api_key, items)
         changes = []
         checked = now()
+        price_threshold = float(settings.get("threshold_price_pct", 1.0))
+        spp_threshold = float(settings.get("threshold_spp_pp", 1.0))
+        valid_count = 0
         with connect() as c:
             for item in items:
                 offer = str(item.get("offer_id") or item.get("product_id") or "").strip()
@@ -425,23 +489,34 @@ async def check_one_ozon_db(db_path):
                 seller_price = parse_seller_price(item)
                 if seller_price is None:
                     continue
+                valid_count += 1
                 sku = str(item.get("sku") or "")
                 customer_price, spp = customer_map.get(sku, (None, None))
                 old = c.execute("SELECT * FROM ozon_price_snapshots WHERE offer_id=?", (offer,)).fetchone()
                 if old:
-                    if old["seller_price"] is not None and abs(seller_price - float(old["seller_price"])) > 0.009:
-                        diff = seller_price - float(old["seller_price"])
-                        pct = diff / float(old["seller_price"]) * 100 if old["seller_price"] else 0
-                        direction = "увеличилась" if diff > 0 else "уменьшилась"
-                        changes.append(f"💰 {offer}: цена {direction} на {abs(diff):.2f} ₽ ({abs(pct):.2f}%). Было {float(old['seller_price']):.2f} ₽ → стало {seller_price:.2f} ₽.")
-                    if spp is not None and old["spp_percent"] is not None and abs(spp - float(old["spp_percent"])) > 0.009:
-                        diff = spp - float(old["spp_percent"])
-                        pct = diff / float(old["spp_percent"]) * 100 if old["spp_percent"] else None
-                        direction = "увеличилась" if diff > 0 else "уменьшилась"
-                        pct_text = f" ({abs(pct):.2f}% относительно прежней СПП)" if pct is not None else ""
-                        changes.append(f"🎯 {offer}: расчётная СПП {direction} на {abs(diff):.2f} п.п.{pct_text}. Было {float(old['spp_percent']):.2f}% → стало {spp:.2f}%.")
+                    if old["seller_price"] is not None and float(old["seller_price"]) > 0:
+                        old_price = float(old["seller_price"])
+                        diff = seller_price - old_price
+                        pct = diff / old_price * 100
+                        if abs(pct) >= price_threshold:
+                            direction = "увеличилась" if diff > 0 else "уменьшилась"
+                            changes.append(f"💰 {offer} (SKU {sku}): ваша цена {direction} на {abs(pct):.2f}%. Было {old_price:.2f} ₽ → стало {seller_price:.2f} ₽.")
+                    if customer_price is not None and old["customer_price"] is not None and float(old["customer_price"]) > 0:
+                        old_customer = float(old["customer_price"])
+                        customer_diff_pct = (customer_price - old_customer) / old_customer * 100
+                        if abs(customer_diff_pct) >= price_threshold:
+                            direction = "увеличилась" if customer_diff_pct > 0 else "уменьшилась"
+                            changes.append(f"🛍 {offer} (SKU {sku}): цена покупателя {direction} на {abs(customer_diff_pct):.2f}%. Было {old_customer:.2f} ₽ → стало {customer_price:.2f} ₽.")
+                    if spp is not None and old["spp_percent"] is not None:
+                        old_spp = float(old["spp_percent"])
+                        spp_diff = spp - old_spp
+                        if abs(spp_diff) >= spp_threshold:
+                            direction = "увеличилась" if spp_diff > 0 else "уменьшилась"
+                            changes.append(f"🎯 {offer} (SKU {sku}): СПП {direction} на {abs(spp_diff):.2f} п.п. Было {old_spp:.2f}% → стало {spp:.2f}%.")
                 c.execute("INSERT OR REPLACE INTO ozon_price_snapshots(offer_id,product_id,sku,seller_price,customer_price,spp_percent,checked_at) VALUES(?,?,?,?,?,?,?)",
                           (offer, str(item.get("product_id") or ""), sku, seller_price, customer_price, spp, checked))
+            c.execute("UPDATE ozon_monitor_settings SET last_checked=?, last_error=NULL, product_count=? WHERE id=1",
+                      (checked, valid_count))
         return changes
     finally:
         _current_db.reset(token)
@@ -454,7 +529,6 @@ async def ozon_monitor_loop(app):
             try:
                 changes = await check_one_ozon_db(path)
                 if changes:
-                    # Имя Telegram ID берём из имени файла; владелец задаётся env.
                     user_id = int(OWNER_TELEGRAM_ID) if path == DB_PATH and OWNER_TELEGRAM_ID else (int(path.stem) if path.parent == USER_DB_DIR else None)
                     if user_id:
                         text_msg = "🔔 Изменения в кабинете Ozon\n\n" + "\n\n".join(changes[:30])
@@ -462,7 +536,7 @@ async def ozon_monitor_loop(app):
                             text_msg += f"\n\nИ ещё изменений: {len(changes)-30}."
                         await app.bot.send_message(chat_id=user_id, text=text_msg)
             except Exception as exc:
-                # Ошибка одного кабинета не останавливает мониторинг остальных.
+                set_monitor_error(path, exc)
                 print(f"Ozon monitor error for {path.name}: {str(exc)[:250]}")
         await asyncio.sleep(OZON_CHECK_INTERVAL * 60)
 
@@ -604,6 +678,21 @@ def stats_text(period):
         "Показатели рассчитаны по сохранённым операциям и себестоимости на момент записи. "
         "Это не выручка и не бухгалтерская чистая прибыль."
     )
+
+def ozon_monitor_keyboard():
+    settings = monitor_settings()
+    toggle_label = "⏸ Выключить мониторинг" if settings.get("enabled", 1) else "▶️ Включить мониторинг"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Проверить сейчас", callback_data="ozon_monitor_check")],
+        [InlineKeyboardButton(toggle_label, callback_data="ozon_monitor_toggle")],
+        [InlineKeyboardButton("🔌 Проверить Seller API", callback_data="ozon_status")],
+        [InlineKeyboardButton("🔑 Подключить / переподключить", callback_data="ozon_connect")],
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+    ])
+
+@user_database
+async def show_monitor_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(monitor_panel_text(), reply_markup=ozon_monitor_keyboard())
 
 @user_database
 async def show_promotion_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -918,6 +1007,29 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["flow"] = "ozon_client_id"
         await query.message.reply_text("Введите Client-Id из кабинета Ozon Seller. Подключайте только кабинет, которым вы или взрослый владелец имеете право управлять.", reply_markup=INPUT_MENU)
         return
+    if data == "ozon_monitor_toggle":
+        settings = monitor_settings()
+        creds = get_ozon_credentials()
+        if not creds:
+            await query.message.reply_text("Сначала подключите Ozon Seller API.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔌 Подключить Seller API", callback_data="ozon_connect")]]))
+            return
+        set_monitor_enabled(not bool(settings.get("enabled", 1)))
+        await query.message.reply_text(monitor_panel_text(), reply_markup=ozon_monitor_keyboard())
+        return
+    if data == "ozon_monitor_check":
+        try:
+            creds = get_ozon_credentials()
+            if not creds:
+                raise RuntimeError("Сначала подключите Ozon Seller API.")
+            set_monitor_enabled(True)
+            changes = await check_one_ozon_db(_current_db.get() or DB_PATH)
+            summary = f"\n\nПроверка завершена. Изменений выше порогов: {len(changes)}."
+            if changes:
+                summary += "\n\n" + "\n\n".join(changes[:15])
+            await query.message.reply_text(monitor_panel_text() + summary, reply_markup=ozon_monitor_keyboard())
+        except Exception as exc:
+            await query.message.reply_text("❌ Не удалось выполнить проверку: " + str(exc)[:300], reply_markup=ozon_monitor_keyboard())
+        return
     if data == "ozon_status":
         try:
             creds = get_ozon_credentials()
@@ -931,8 +1043,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
             client_id, api_key = creds
-            await ozon_post(client_id, api_key, "/v3/product/list", {
-                "filter": {"visibility": "ALL"}, "limit": 1
+            await ozon_post(client_id, api_key, "/v5/product/info/prices", {
+                "filter": {"visibility": "ALL"}, "limit": 1, "cursor": ""
             })
             await query.message.reply_text(
                 f"✅ Seller API подключён и отвечает.\nClient-Id: {client_id}",
@@ -1312,7 +1424,7 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     menu_actions = {
         "📦 Товары", "➕ Добавить товар", "💰 Изменить себестоимость",
         "🗑 Удалить товар", "🛒 Продажа", "↩️ Возврат", "💸 Расход", "💰 Выплата",
-        "📊 Статистика", "🛠 Управление операциями", "📜 История", "🧹 Сбросить продажи", "🔎 Поиск товара", "📅 Продажа за день", "📦 Отправка FBO", "📊 Отчёт за дату", "🧮 Юнит-экономика", "🔌 Подключить Ozon", "🤖 ИИ-помощник", "🚀 Продвижение ПФ Ozon"
+        "📊 Статистика", "🛠 Управление операциями", "📜 История", "🧹 Сбросить продажи", "🔎 Поиск товара", "📅 Продажа за день", "📦 Отправка FBO", "📊 Отчёт за дату", "🧮 Юнит-экономика", "🔌 Подключить Ozon", "📈 Мониторинг цен и СПП", "🤖 ИИ-помощник", "🚀 Продвижение ПФ Ozon"
     }
     if text in menu_actions:
         context.user_data.clear()
@@ -1341,6 +1453,8 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as exc:
                 status = f"Настройка шифрования не завершена: {str(exc)[:180]}"
             await update.message.reply_text(status + f"\nПроверка: каждые {OZON_CHECK_INTERVAL} минут.\n\nНажмите подключить, чтобы начать.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔌 Подключить / переподключить", callback_data="ozon_connect")],[InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]]))
+        elif text == "📈 Мониторинг цен и СПП":
+            await show_monitor_panel(update, context)
         elif text == "🧮 Юнит-экономика":
             context.user_data["flow"] = "unit_calc"
             context.user_data["unit_data"] = {}
@@ -1395,7 +1509,7 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             current_db = _current_db.get() or DB_PATH
             baseline_changes = await check_one_ozon_db(current_db)
             context.user_data.clear()
-            await update.effective_chat.send_message("✅ Seller API подключён! Текущие цены загружены как начальная база для сравнения. Уведомления о новых изменениях начнут приходить при следующих проверках.", reply_markup=MENU)
+            await update.effective_chat.send_message("✅ Seller API подключён!\n\nТекущие цены сохранены как начальная база. Мониторинг включён: проверка каждый час, круглосуточно. Откройте «📈 Мониторинг цен и СПП» для статуса и управления.", reply_markup=MENU)
         except Exception as exc:
             context.user_data["flow"] = "ozon_api_key"
             await update.effective_chat.send_message("Не удалось проверить ключ или сохранить подключение. Проверьте Client-Id, права API и настройку шифрования в Bothost. Ошибка: " + str(exc)[:250] + "\nОтправьте Api-Key ещё раз либо нажмите «Отмена».", reply_markup=INPUT_MENU)
