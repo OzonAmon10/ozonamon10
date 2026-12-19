@@ -544,7 +544,7 @@ def stats_text(period):
         for name, item in sorted(shipped.items(), key=lambda x: x[0].casefold())
     ]
 
-    # Дополнительный свод по каждому товару: количество и себестоимость.
+    # Краткий свод по каждому товару: только итоговое количество.
     # Возвраты вычитаются, так как товар возвращается продавцу, а не на FBO.
     all_product_names = set(sold) | set(returned) | set(shipped)
     product_totals = []
@@ -576,14 +576,7 @@ def stats_text(period):
         total_fbo_cost += shipped_cost_for_product
         total_combined_cost += combined_cost
 
-        product_totals.append(
-            f"• {name}\n"
-            f"  Количество: {sold_for_product} − {returned_for_product} + "
-            f"{shipped_for_product} = {combined_qty} шт.\n"
-            f"  Сумма: {money(sold_cost_for_product)} − "
-            f"{money(returned_cost_for_product)} + {money(shipped_cost_for_product)} "
-            f"= {money(combined_cost)}"
-        )
+        product_totals.append(f"• {name} — {combined_qty} шт.")
 
     net_cost = sold_cost - returned_cost + expenses
 
@@ -600,12 +593,9 @@ def stats_text(period):
         f"📦 ОТПРАВКИ FBO\n"
         + ("\n".join(shipment_lines) if shipment_lines else "Пока нет отправок FBO.")
         + f"\n\nПоставок: {len(shipment_ids)}\nВсего отправлено: {shipped_qty} шт.\nСебестоимость отправок: {money(shipped_cost)}\n\n"
-        f"📊 СВОД ПО ТОВАРАМ: ПРОДАНО − ВОЗВРАЩЕНО + ОТПРАВЛЕНО FBO\n"
+        f"📊 СВОД ПО ТОВАРАМ\n"
         + ("\n".join(product_totals) if product_totals else "Пока нет данных по товарам.")
-        + f"\n\nИТОГО ПО КОЛИЧЕСТВУ: {total_net_sold_qty} + "
-        f"{total_fbo_qty} = {total_combined_qty} шт.\n"
-        + f"ИТОГО ПО СУММЕ: {money(total_net_sold_cost)} + "
-        f"{money(total_fbo_cost)} = {money(total_combined_cost)}\n\n"
+        + f"\n\nИТОГО: {total_combined_qty} шт. · {money(total_combined_cost)}\n\n"
         f"💸 РАСХОДЫ\n"
         f"{money(expenses)}\n\n"
         f"📦 ИТОГОВАЯ СЕБЕСТОИМОСТЬ С РАСХОДАМИ\n"
@@ -1525,11 +1515,22 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.clear()
                 return
             with connect() as c:
+                # Обновляем карточку товара и все прошлые товарные операции.
+                # Количество и даты не меняются — пересчитывается только сумма себестоимости.
                 c.execute("UPDATE products SET unit_cost=? WHERE id=?", (value, p["id"]))
+                c.execute(
+                    """UPDATE operations
+                       SET amount = qty * ?
+                       WHERE kind IN ('sale', 'return', 'shipment')
+                         AND product_name = ? COLLATE NOCASE""",
+                    (value, p["name"])
+                )
             await update.message.reply_text(
                 f"✅ Себестоимость товара «{p['name']}» изменена.\n"
                 f"Было: {money(p['unit_cost'])}\nСтало: {money(value)} за штуку.\n\n"
-                "Новые продажи будут считаться по новой себестоимости; старые записи не изменятся.",
+                "🔄 Пересчитана себестоимость всех прошлых продаж, возвратов и отправок FBO "
+                "по этому товару. Количество и даты операций сохранены. "
+                "Статистика за день, неделю, месяц и всё время обновится автоматически.",
                 reply_markup=MENU
             )
         else:
