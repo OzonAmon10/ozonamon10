@@ -544,24 +544,45 @@ def stats_text(period):
         for name, item in sorted(shipped.items(), key=lambda x: x[0].casefold())
     ]
 
-    # Дополнительный свод по каждому товару.
-    # Возвраты вычитаются: возвращённый товар уходит продавцу,
-    # а не возвращается в остаток FBO на Ozon.
+    # Дополнительный свод по каждому товару: количество и себестоимость.
+    # Возвраты вычитаются, так как товар возвращается продавцу, а не на FBO.
     all_product_names = set(sold) | set(returned) | set(shipped)
     product_totals = []
     total_net_sold_qty = total_fbo_qty = total_combined_qty = 0
+    total_net_sold_cost = total_fbo_cost = total_combined_cost = 0.0
+
     for name in sorted(all_product_names, key=str.casefold):
-        sold_for_product = sold.get(name, {}).get("qty", 0)
-        returned_for_product = returned.get(name, {}).get("qty", 0)
-        shipped_for_product = shipped.get(name, {}).get("qty", 0)
+        sold_item = sold.get(name, {})
+        returned_item = returned.get(name, {})
+        shipped_item = shipped.get(name, {})
+
+        sold_for_product = sold_item.get("qty", 0)
+        returned_for_product = returned_item.get("qty", 0)
+        shipped_for_product = shipped_item.get("qty", 0)
+
+        sold_cost_for_product = sold_item.get("cost", 0)
+        returned_cost_for_product = returned_item.get("cost", 0)
+        shipped_cost_for_product = shipped_item.get("cost", 0)
+
         net_sold_for_product = sold_for_product - returned_for_product
         combined_qty = net_sold_for_product + shipped_for_product
+        net_sold_cost_for_product = sold_cost_for_product - returned_cost_for_product
+        combined_cost = net_sold_cost_for_product + shipped_cost_for_product
+
         total_net_sold_qty += net_sold_for_product
         total_fbo_qty += shipped_for_product
         total_combined_qty += combined_qty
+        total_net_sold_cost += net_sold_cost_for_product
+        total_fbo_cost += shipped_cost_for_product
+        total_combined_cost += combined_cost
+
         product_totals.append(
-            f"• {name}: {sold_for_product} − {returned_for_product} + "
-            f"{shipped_for_product} = {combined_qty} шт."
+            f"• {name}\n"
+            f"  Количество: {sold_for_product} − {returned_for_product} + "
+            f"{shipped_for_product} = {combined_qty} шт.\n"
+            f"  Сумма: {money(sold_cost_for_product)} − "
+            f"{money(returned_cost_for_product)} + {money(shipped_cost_for_product)} "
+            f"= {money(combined_cost)}"
         )
 
     net_cost = sold_cost - returned_cost + expenses
@@ -579,9 +600,12 @@ def stats_text(period):
         f"📦 ОТПРАВКИ FBO\n"
         + ("\n".join(shipment_lines) if shipment_lines else "Пока нет отправок FBO.")
         + f"\n\nПоставок: {len(shipment_ids)}\nВсего отправлено: {shipped_qty} шт.\nСебестоимость отправок: {money(shipped_cost)}\n\n"
-        f"📊 СВОД ПО ТОВАРАМ: ПРОДАНО − ВОЗВРАЩЕНО + ОТПРАВЛЕНО FBO\\n"
-        + ("\\n".join(product_totals) if product_totals else "Пока нет данных по товарам.")
-        + f"\\n\\nИтого: {total_net_sold_qty} + {total_fbo_qty} = {total_combined_qty} шт.\\n\\n"
+        f"📊 СВОД ПО ТОВАРАМ: ПРОДАНО − ВОЗВРАЩЕНО + ОТПРАВЛЕНО FBO\n"
+        + ("\n".join(product_totals) if product_totals else "Пока нет данных по товарам.")
+        + f"\n\nИТОГО ПО КОЛИЧЕСТВУ: {total_net_sold_qty} + "
+        f"{total_fbo_qty} = {total_combined_qty} шт.\n"
+        + f"ИТОГО ПО СУММЕ: {money(total_net_sold_cost)} + "
+        f"{money(total_fbo_cost)} = {money(total_combined_cost)}\n\n"
         f"💸 РАСХОДЫ\n"
         f"{money(expenses)}\n\n"
         f"📦 ИТОГОВАЯ СЕБЕСТОИМОСТЬ С РАСХОДАМИ\n"
@@ -729,7 +753,7 @@ async def ask_ai(question, context):
             for content in item.get("content", []):
                 if content.get("type") == "output_text":
                     answer_parts.append(content.get("text", ""))
-        answer = "\\n".join(part for part in answer_parts if part).strip()
+        answer = "\n".join(part for part in answer_parts if part).strip()
         if not answer:
             answer = "Не получилось получить ответ. Попробуйте задать вопрос иначе."
         history.append({"role": "assistant", "content": answer})
@@ -1685,7 +1709,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @user_database
 async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"Ваш Telegram ID: {update.effective_user.id}\\n"
+        f"Ваш Telegram ID: {update.effective_user.id}\n"
         "Этот номер можно указать в OWNER_TELEGRAM_ID в Bothost, "
         "чтобы сохранить доступ к прежней базе владельца."
     )
